@@ -26,6 +26,20 @@ type GeneratedConfig struct {
 	ProposedOIDs   map[string]string `json:"proposedOIDs,omitempty"`
 }
 
+type CLIOptions struct {
+	Daemon         bool
+	ConfigFile     string
+	Endpoint       string
+	Force          bool
+	GenerateConfig bool
+	Help           bool
+	PatchConfig    bool
+	GenerateMIB    bool
+	BaseOID        string
+	ScrapeInterval int
+	Verbose        bool
+}
+
 type MetricStats struct {
 	Count         int
 	SawFractional bool
@@ -57,22 +71,95 @@ func (s *MetricStats) Add(value float64) {
 }
 
 func main() {
-	metricEndpoint := flag.String("endpoint", "https://localhost:7217/metrics", "Prometheus/OpenMetrics endpoint to scrape")
-	baseOID := flag.String("base-oid", defaultBaseOID, "Base OID used for generated metric OIDs")
-	scrapeInterval := flag.Int("scrape-interval", 0, "Service scrape interval in seconds (0 means on-demand/no caching)")
-	configOut := flag.String("config-out", "generated_config.json", "Path to write generated config JSON; use '-' for stdout")
-	verbose := flag.Bool("verbose", false, "Log each parsed series")
-	flag.Parse()
-
-	stats, err := ScrapeAndAggregate(*metricEndpoint, *verbose)
+	options, err := ParseCLIOptions(os.Args[1:])
 	if err != nil {
-		log.Fatalf("Error scraping metrics: %v", err)
+		if err == flag.ErrHelp {
+			return
+		}
+		log.Fatalf("Error parsing arguments: %v", err)
 	}
 
-	generated := GenerateMetricConfig(stats, *metricEndpoint, *baseOID, *scrapeInterval)
-	if err := WriteGeneratedConfig(generated, *configOut); err != nil {
-		log.Fatalf("Error writing config: %v", err)
+	if err := Run(options); err != nil {
+		log.Fatalf("Error: %v", err)
 	}
+}
+
+func ParseCLIOptions(args []string) (CLIOptions, error) {
+	options := CLIOptions{
+		Endpoint:       "https://localhost:7217/metrics",
+		ConfigFile:     "generated_config.json",
+		BaseOID:        defaultBaseOID,
+		ScrapeInterval: 0,
+	}
+
+	flagSet := flag.NewFlagSet("metrics_turducken", flag.ContinueOnError)
+	flagSet.Usage = func() {
+		fmt.Fprintf(flagSet.Output(), "Usage of %s:\n", flagSet.Name())
+		flagSet.PrintDefaults()
+	}
+	flagSet.BoolVar(&options.Daemon, "daemon", false, "Daemon mode. Used for executing as a service")
+	flagSet.BoolVar(&options.Daemon, "d", false, "Daemon mode. Used for executing as a service")
+	flagSet.StringVar(&options.ConfigFile, "config-file", options.ConfigFile, "Path to the configuration file")
+	flagSet.StringVar(&options.ConfigFile, "c", options.ConfigFile, "Path to the configuration file")
+	flagSet.StringVar(&options.Endpoint, "endpoint", options.Endpoint, "The HTTP endpoint to poll for metrics")
+	flagSet.StringVar(&options.Endpoint, "e", options.Endpoint, "The HTTP endpoint to poll for metrics")
+	flagSet.BoolVar(&options.Force, "force", false, "Overwrite existing configuration file")
+	flagSet.BoolVar(&options.Force, "f", false, "Overwrite existing configuration file")
+	flagSet.BoolVar(&options.GenerateConfig, "generate-config", false, "Poll an endpoint and generate a configuration json file")
+	flagSet.BoolVar(&options.GenerateConfig, "g", false, "Poll an endpoint and generate a configuration json file")
+	flagSet.BoolVar(&options.Help, "help", false, "Show help about these options")
+	flagSet.BoolVar(&options.Help, "h", false, "Show help about these options")
+	flagSet.BoolVar(&options.PatchConfig, "patch-config", false, "Combine existing configuration with inferred configuration from polling endpoint")
+	flagSet.BoolVar(&options.PatchConfig, "p", false, "Combine existing configuration with inferred configuration from polling endpoint")
+	flagSet.BoolVar(&options.GenerateMIB, "generate-mib", false, "Generate MIB description based on inferred or explicit configuration")
+	flagSet.BoolVar(&options.GenerateMIB, "m", false, "Generate MIB description based on inferred or explicit configuration")
+	flagSet.StringVar(&options.BaseOID, "base-oid", options.BaseOID, "Base OID used for generated metric OIDs")
+	flagSet.IntVar(&options.ScrapeInterval, "scrape-interval", options.ScrapeInterval, "Service scrape interval in seconds (0 means on-demand/no caching)")
+	flagSet.BoolVar(&options.Verbose, "verbose", false, "Log each parsed series")
+
+	if err := flagSet.Parse(args); err != nil {
+		return CLIOptions{}, err
+	}
+
+	if options.Help {
+		flagSet.Usage()
+		return CLIOptions{}, flag.ErrHelp
+	}
+
+	if !options.GenerateConfig && !options.PatchConfig && !options.GenerateMIB {
+		options.GenerateConfig = true
+	}
+
+	return options, nil
+}
+
+func Run(options CLIOptions) error {
+	if options.PatchConfig {
+		return fmt.Errorf("patch-config is not implemented yet")
+	}
+	if options.GenerateMIB {
+		return fmt.Errorf("generate-mib is not implemented yet")
+	}
+
+	if options.Daemon {
+		log.Printf("Daemon mode requested; service loop is not implemented yet")
+	}
+
+	if !options.GenerateConfig {
+		return nil
+	}
+
+	stats, err := ScrapeAndAggregate(options.Endpoint, options.Verbose)
+	if err != nil {
+		return fmt.Errorf("scraping metrics: %w", err)
+	}
+
+	generated := GenerateMetricConfig(stats, options.Endpoint, options.BaseOID, options.ScrapeInterval)
+	if err := WriteGeneratedConfig(generated, options.ConfigFile, options.Force); err != nil {
+		return fmt.Errorf("writing config: %w", err)
+	}
+
+	return nil
 }
 
 func ScrapeAndAggregate(metricEndpoint string, verbose bool) (map[string]*MetricStats, error) {
@@ -167,7 +254,7 @@ func GenerateMetricConfig(stats map[string]*MetricStats, endpoint string, baseOI
 	}
 }
 
-func WriteGeneratedConfig(config GeneratedConfig, configOut string) error {
+func WriteGeneratedConfig(config GeneratedConfig, configOut string, force bool) error {
 	payload, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -176,6 +263,14 @@ func WriteGeneratedConfig(config GeneratedConfig, configOut string) error {
 	if configOut == "-" {
 		fmt.Println(string(payload))
 		return nil
+	}
+
+	if !force {
+		if _, err := os.Stat(configOut); err == nil {
+			return fmt.Errorf("config file %q already exists; rerun with -f or --force to overwrite", configOut)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("stat config file %q: %w", configOut, err)
+		}
 	}
 
 	if err := os.WriteFile(configOut, append(payload, '\n'), 0644); err != nil {

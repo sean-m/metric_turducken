@@ -32,5 +32,6 @@ Configuring this utility as a service amounts to setting the target endpoint, sc
 - `-e, --endpoint`: The HTTP endpoint to poll for metrics.
 - `-f, --force`: Overwrite existing configuration file.
 - `-g, --generate-config`: Generate configuration. Used to poll an endpoint and generate a configuration json file. If an existing json file exists, it will not be overwritten without the -f (force) flag.
+- `-h, --help`: Show help about these options.
 - `-p, --patch-config`: Combine existing configuration (if exists) with inferred configuration from polling endpoint.
 - `-m, --generate-mib`: Generate MIB description based on infered or explicit configuration. Panics if there's no configuration and an endpoint is not specified.
