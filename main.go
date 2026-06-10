@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -20,10 +21,24 @@ import (
 const defaultBaseOID = ".1.3.6.1.4.1.55555.1"
 
 type GeneratedConfig struct {
-	ScrapeInterval int               `json:"scrapeInterval"`
-	Endpoint       string            `json:"endpoint"`
-	DataTypes      map[string]string `json:"dataTypes"`
-	ProposedOIDs   map[string]string `json:"proposedOIDs,omitempty"`
+	ScrapeInterval int                            `json:"scrapeInterval"`
+	Endpoint       string                         `json:"endpoint"`
+	DataTypes      map[string]string              `json:"dataTypes"`
+	ProposedOIDs   map[string]string              `json:"proposedOIDs,omitempty"`
+	IndexedMetrics map[string]IndexedMetricConfig `json:"indexedMetrics,omitempty"`
+}
+
+type IndexedMetricConfig struct {
+	IndexKey  string                 `json:"indexKey"`
+	ValueKey  string                 `json:"valueKey"`
+	LabelKeys map[string]string      `json:"labelKeys,omitempty"`
+	Rows      map[string]LabelValues `json:"rows"`
+}
+
+type LabelValues map[string]string
+
+type SeriesDefinition struct {
+	Labels LabelValues
 }
 
 type CLIOptions struct {
@@ -46,6 +61,11 @@ type MetricStats struct {
 	SawNegative   bool
 	Min           float64
 	Max           float64
+}
+
+type ScrapeResult struct {
+	MetricStats  map[string]*MetricStats
+	MetricSeries map[string]map[string]SeriesDefinition
 }
 
 func (s *MetricStats) Add(value float64) {
@@ -149,12 +169,12 @@ func Run(options CLIOptions) error {
 		return nil
 	}
 
-	stats, err := ScrapeAndAggregate(options.Endpoint, options.Verbose)
+	scrapeResult, err := ScrapeAndAggregate(options.Endpoint, options.Verbose)
 	if err != nil {
 		return fmt.Errorf("scraping metrics: %w", err)
 	}
 
-	generated := GenerateMetricConfig(stats, options.Endpoint, options.BaseOID, options.ScrapeInterval)
+	generated := GenerateMetricConfig(scrapeResult, options.Endpoint, options.BaseOID, options.ScrapeInterval)
 	if err := WriteGeneratedConfig(generated, options.ConfigFile, options.Force); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
@@ -162,10 +182,10 @@ func Run(options CLIOptions) error {
 	return nil
 }
 
-func ScrapeAndAggregate(metricEndpoint string, verbose bool) (map[string]*MetricStats, error) {
+func ScrapeAndAggregate(metricEndpoint string, verbose bool) (ScrapeResult, error) {
 	resp, err := http.Get(metricEndpoint)
 	if err != nil {
-		return nil, fmt.Errorf("fetch metrics: %w", err)
+		return ScrapeResult{}, fmt.Errorf("fetch metrics: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -173,7 +193,7 @@ func ScrapeAndAggregate(metricEndpoint string, verbose bool) (map[string]*Metric
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read metrics body: %w", err)
+		return ScrapeResult{}, fmt.Errorf("read metrics body: %w", err)
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -184,10 +204,11 @@ func ScrapeAndAggregate(metricEndpoint string, verbose bool) (map[string]*Metric
 		log.Printf("Parser selection warning: %v", err)
 	}
 	if parser == nil {
-		return nil, fmt.Errorf("unable to construct parser for content type %q", contentType)
+		return ScrapeResult{}, fmt.Errorf("unable to construct parser for content type %q", contentType)
 	}
 
 	stats := map[string]*MetricStats{}
+	metricSeries := map[string]map[string]SeriesDefinition{}
 
 	for {
 		entry, err := parser.Next()
@@ -195,7 +216,7 @@ func ScrapeAndAggregate(metricEndpoint string, verbose bool) (map[string]*Metric
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("parse metrics: %w", err)
+			return ScrapeResult{}, fmt.Errorf("parse metrics: %w", err)
 		}
 		if entry != textparse.EntrySeries {
 			continue
@@ -222,15 +243,36 @@ func ScrapeAndAggregate(metricEndpoint string, verbose bool) (map[string]*Metric
 			stats[metricName] = &MetricStats{}
 		}
 		stats[metricName].Add(value)
+
+		seriesLabels := LabelValues{}
+		lbls.Range(func(label labels.Label) {
+			if label.Name == labels.MetricName {
+				return
+			}
+			seriesLabels[label.Name] = label.Value
+		})
+
+		if len(seriesLabels) > 0 {
+			signature := LabelSignature(seriesLabels)
+			if metricSeries[metricName] == nil {
+				metricSeries[metricName] = map[string]SeriesDefinition{}
+			}
+			if _, exists := metricSeries[metricName][signature]; !exists {
+				metricSeries[metricName][signature] = SeriesDefinition{Labels: seriesLabels}
+			}
+		}
 	}
 
 	log.Printf("Status Code: %d", resp.StatusCode)
-	return stats, nil
+	return ScrapeResult{
+		MetricStats:  stats,
+		MetricSeries: metricSeries,
+	}, nil
 }
 
-func GenerateMetricConfig(stats map[string]*MetricStats, endpoint string, baseOID string, scrapeInterval int) GeneratedConfig {
-	metricNames := make([]string, 0, len(stats))
-	for metricName := range stats {
+func GenerateMetricConfig(result ScrapeResult, endpoint string, baseOID string, scrapeInterval int) GeneratedConfig {
+	metricNames := make([]string, 0, len(result.MetricStats))
+	for metricName := range result.MetricStats {
 		metricNames = append(metricNames, metricName)
 	}
 	sort.Strings(metricNames)
@@ -238,12 +280,63 @@ func GenerateMetricConfig(stats map[string]*MetricStats, endpoint string, baseOI
 	trimmedBaseOID := strings.TrimSuffix(baseOID, ".")
 	dataTypes := make(map[string]string, len(metricNames))
 	proposedOIDs := make(map[string]string, len(metricNames))
+	indexedMetrics := map[string]IndexedMetricConfig{}
+	nextOIDIndex := 1
 
-	for idx, metricName := range metricNames {
-		metricStats := stats[metricName]
+	for _, metricName := range metricNames {
+		metricStats := result.MetricStats[metricName]
 		snmpName := ToSNMPName(metricName)
-		dataTypes[snmpName] = InferTypeFromStats(metricName, metricStats)
-		proposedOIDs[snmpName] = fmt.Sprintf("%s.%d", trimmedBaseOID, idx+1)
+		inferredType := InferTypeFromStats(metricName, metricStats)
+
+		seriesBySignature := result.MetricSeries[metricName]
+		if len(seriesBySignature) == 0 {
+			dataTypes[snmpName] = inferredType
+			proposedOIDs[snmpName] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+			nextOIDIndex++
+			continue
+		}
+
+		indexKey := fmt.Sprintf("%s_index", snmpName)
+		valueKey := fmt.Sprintf("%s_value", snmpName)
+		dataTypes[indexKey] = "Integer32"
+		proposedOIDs[indexKey] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+		nextOIDIndex++
+		dataTypes[valueKey] = inferredType
+		proposedOIDs[valueKey] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+		nextOIDIndex++
+
+		labelNames := LabelNamesFromSeries(seriesBySignature)
+		labelKeys := make(map[string]string, len(labelNames))
+		for _, labelName := range labelNames {
+			labelTypeName := fmt.Sprintf("%s_label_%s", snmpName, ToSNMPName(labelName))
+			dataTypes[labelTypeName] = "OctetString"
+			proposedOIDs[labelTypeName] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+			nextOIDIndex++
+			labelKeys[labelName] = labelTypeName
+		}
+
+		signatures := make([]string, 0, len(seriesBySignature))
+		for signature := range seriesBySignature {
+			signatures = append(signatures, signature)
+		}
+		sort.Strings(signatures)
+
+		rows := make(map[string]LabelValues, len(signatures))
+		for idx, signature := range signatures {
+			rowIndex := strconv.Itoa(idx + 1)
+			rowLabels := LabelValues{}
+			for _, labelName := range labelNames {
+				rowLabels[labelName] = seriesBySignature[signature].Labels[labelName]
+			}
+			rows[rowIndex] = rowLabels
+		}
+
+		indexedMetrics[snmpName] = IndexedMetricConfig{
+			IndexKey:  indexKey,
+			ValueKey:  valueKey,
+			LabelKeys: labelKeys,
+			Rows:      rows,
+		}
 	}
 
 	return GeneratedConfig{
@@ -251,7 +344,44 @@ func GenerateMetricConfig(stats map[string]*MetricStats, endpoint string, baseOI
 		Endpoint:       endpoint,
 		DataTypes:      dataTypes,
 		ProposedOIDs:   proposedOIDs,
+		IndexedMetrics: indexedMetrics,
 	}
+}
+
+func LabelSignature(labels LabelValues) string {
+	if len(labels) == 0 {
+		return ""
+	}
+
+	keys := make([]string, 0, len(labels))
+	for key := range labels {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+"="+labels[key])
+	}
+
+	return strings.Join(parts, "|")
+}
+
+func LabelNamesFromSeries(seriesBySignature map[string]SeriesDefinition) []string {
+	nameSet := map[string]struct{}{}
+	for _, definition := range seriesBySignature {
+		for labelName := range definition.Labels {
+			nameSet[labelName] = struct{}{}
+		}
+	}
+
+	labelNames := make([]string, 0, len(nameSet))
+	for labelName := range nameSet {
+		labelNames = append(labelNames, labelName)
+	}
+	sort.Strings(labelNames)
+
+	return labelNames
 }
 
 func WriteGeneratedConfig(config GeneratedConfig, configOut string, force bool) error {

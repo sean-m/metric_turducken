@@ -6,8 +6,8 @@ The utility operates as a long running service or as a command line utility for 
 ## Feature TODO
 - [x] Scrape and infer types from an endpoint
 - [x] Generate configuration with inferred types, names and proposed OIDs
-- [ ] Parse command line arguements
-- [ ] Parse labels and expose as OCTET STRING values
+- [x] Parse command line arguements
+- [x] Parse labels and expose as OCTET STRING values
 - [ ] Generate MIB from configured types
 - [ ] HTTP authentication: Basic, OAuth.
 
@@ -25,6 +25,49 @@ Configuring this utility as a service amounts to setting the target endpoint, sc
     }
 }
 ```
+
+## Indexed Metrics
+When a Prometheus metric name appears with multiple label combinations, the generator models it as an SNMP-style table.
+
+- Each unique label set for a metric becomes one row.
+- A synthetic integer index (`..._index`) is created to identify each row.
+- The metric value is exposed as a value column (`..._value`).
+- Label values are exposed as `OctetString` columns (`..._label_<labelName>`).
+
+This provides an SNMP-like translation pattern similar to `ifIndex`: clients can walk table rows by index and then read value and label columns for each row.
+
+### Indexed Output Example
+```json
+{
+    "dataTypes": {
+        "connector_sync_updates_index": "Integer32",
+        "connector_sync_updates_value": "Gauge32",
+        "connector_sync_updates_label_connector": "OctetString"
+    },
+    "indexedMetrics": {
+        "connector_sync_updates": {
+            "indexKey": "connector_sync_updates_index",
+            "valueKey": "connector_sync_updates_value",
+            "labelKeys": {
+                "connector": "connector_sync_updates_label_connector"
+            },
+            "rows": {
+                "1": {
+                    "connector": "garage.mcardletech.com"
+                },
+                "2": {
+                    "connector": "mcardletech.onmicrosoft.com - AAD"
+                }
+            }
+        }
+    }
+}
+```
+
+### Index Stability Notes
+- Index values are assigned per metric name, not globally across all metrics.
+- Within one generation run, assignment is deterministic.
+- If the set of label combinations changes over time, row indices may be reassigned in future generations.
 
 ## CLI Options
 - `-d, --daemon`: Daemon mode. Used for executing as a service. Logs are written to stdout, stderror.
