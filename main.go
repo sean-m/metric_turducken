@@ -19,6 +19,7 @@ import (
 )
 
 const defaultBaseOID = ".1.3.6.1.4.1.55555.1"
+const requiredTableNamePlaceholder = "__REQUIRED_TABLE_NAME__"
 
 type GeneratedConfig struct {
 	ScrapeInterval int                            `json:"scrapeInterval"`
@@ -26,6 +27,19 @@ type GeneratedConfig struct {
 	DataTypes      map[string]string              `json:"dataTypes"`
 	ProposedOIDs   map[string]string              `json:"proposedOIDs,omitempty"`
 	IndexedMetrics map[string]IndexedMetricConfig `json:"indexedMetrics,omitempty"`
+	MIB            MIBConfigStub                  `json:"mib"`
+}
+
+type MIBConfigStub struct {
+	ModuleName        string            `json:"moduleName"`
+	ModuleIdentityOID string            `json:"moduleIdentityOID"`
+	Organization      string            `json:"organization"`
+	ContactInfo       string            `json:"contactInfo"`
+	Description       string            `json:"description"`
+	Revision          string            `json:"revision"`
+	Imports           []string          `json:"imports"`
+	TypeMappings      map[string]string `json:"typeMappings"`
+	TableNames        map[string]string `json:"tableNames"`
 }
 
 type IndexedMetricConfig struct {
@@ -45,6 +59,7 @@ type CLIOptions struct {
 	Daemon         bool
 	ConfigFile     string
 	Endpoint       string
+	EndpointSet    bool
 	Force          bool
 	GenerateConfig bool
 	Help           bool
@@ -104,6 +119,20 @@ func main() {
 	}
 }
 
+func DefaultMIBConfigStub() MIBConfigStub {
+	return MIBConfigStub{
+		ModuleName:        "",
+		ModuleIdentityOID: "",
+		Organization:      "",
+		ContactInfo:       "",
+		Description:       "",
+		Revision:          "",
+		Imports:           []string{"SNMPv2-SMI", "SNMPv2-TC"},
+		TypeMappings:      map[string]string{},
+		TableNames:        map[string]string{},
+	}
+}
+
 func ParseCLIOptions(args []string) (CLIOptions, error) {
 	options := CLIOptions{
 		Endpoint:       "https://localhost:7217/metrics",
@@ -111,6 +140,7 @@ func ParseCLIOptions(args []string) (CLIOptions, error) {
 		BaseOID:        defaultBaseOID,
 		ScrapeInterval: 0,
 	}
+	options.EndpointSet = hasFlag(args, "-e", "--endpoint")
 
 	flagSet := flag.NewFlagSet("metrics_turducken", flag.ContinueOnError)
 	flagSet.Usage = func() {
@@ -154,11 +184,58 @@ func ParseCLIOptions(args []string) (CLIOptions, error) {
 }
 
 func Run(options CLIOptions) error {
-	if options.PatchConfig {
+	if options.PatchConfig && !options.GenerateMIB {
 		return fmt.Errorf("patch-config is not implemented yet")
 	}
-	if options.GenerateMIB {
-		return fmt.Errorf("generate-mib is not implemented yet")
+
+	if options.Daemon || options.GenerateMIB {
+		cfg, err := LoadGeneratedConfig(options.ConfigFile)
+		if err != nil {
+			return err
+		}
+		if err := ValidateMIBTableNames(cfg); err != nil {
+			return err
+		}
+
+		if options.GenerateMIB {
+			if options.EndpointSet {
+				effectiveEndpoint := strings.TrimSpace(options.Endpoint)
+				if effectiveEndpoint == "" {
+					return fmt.Errorf("generate-mib endpoint flag was provided but empty")
+				}
+
+				scrapeResult, err := ScrapeAndAggregate(effectiveEndpoint, options.Verbose)
+				if err != nil {
+					return fmt.Errorf("generate-mib scrape validation failed: %w", err)
+				}
+
+				inferredConfig, err := GenerateMetricConfig(scrapeResult, effectiveEndpoint, options.BaseOID, cfg.ScrapeInterval)
+				if err != nil {
+					return fmt.Errorf("generate-mib inferred config generation failed: %w", err)
+				}
+
+				if HasInferenceDrift(cfg, inferredConfig) {
+					if !options.Force && !options.PatchConfig {
+						return fmt.Errorf("generate-mib drift detected between scrape and %q; rerun with --force or --patch-config to update json before MIB generation", options.ConfigFile)
+					}
+
+					updated := ApplyInferredConfig(cfg, inferredConfig, effectiveEndpoint)
+					if err := ValidateMIBTableNames(updated); err != nil {
+						return err
+					}
+					if err := WriteGeneratedConfig(updated, options.ConfigFile, true); err != nil {
+						return fmt.Errorf("updating config for generate-mib: %w", err)
+					}
+					cfg = updated
+				}
+			}
+
+			if err := GenerateMIB(cfg); err != nil {
+				return fmt.Errorf("generate-mib failed: %w", err)
+			}
+
+			return nil
+		}
 	}
 
 	if options.Daemon {
@@ -174,12 +251,89 @@ func Run(options CLIOptions) error {
 		return fmt.Errorf("scraping metrics: %w", err)
 	}
 
-	generated := GenerateMetricConfig(scrapeResult, options.Endpoint, options.BaseOID, options.ScrapeInterval)
+	generated, err := GenerateMetricConfig(scrapeResult, options.Endpoint, options.BaseOID, options.ScrapeInterval)
+	if err != nil {
+		return fmt.Errorf("generating config: %w", err)
+	}
 	if err := WriteGeneratedConfig(generated, options.ConfigFile, options.Force); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
 
 	return nil
+}
+
+func hasFlag(args []string, shortFlag string, longFlag string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == shortFlag || arg == longFlag {
+			return true
+		}
+		if strings.HasPrefix(arg, longFlag+"=") {
+			return true
+		}
+	}
+
+	return false
+}
+
+func HasInferenceDrift(existing GeneratedConfig, inferred GeneratedConfig) bool {
+	return !mapsEqual(existing.DataTypes, inferred.DataTypes) ||
+		!mapsEqual(existing.ProposedOIDs, inferred.ProposedOIDs) ||
+		!indexedMetricsEqual(existing.IndexedMetrics, inferred.IndexedMetrics)
+}
+
+func ApplyInferredConfig(existing GeneratedConfig, inferred GeneratedConfig, endpoint string) GeneratedConfig {
+	updated := existing
+	updated.Endpoint = endpoint
+	updated.DataTypes = inferred.DataTypes
+	updated.ProposedOIDs = inferred.ProposedOIDs
+	updated.IndexedMetrics = inferred.IndexedMetrics
+
+	if updated.MIB.TableNames == nil {
+		updated.MIB.TableNames = map[string]string{}
+	}
+
+	for metricName := range updated.IndexedMetrics {
+		resolved, err := resolveTableName(metricName, updated.MIB.TableNames)
+		if err != nil {
+			updated.MIB.TableNames[metricName] = requiredTableNamePlaceholder
+			continue
+		}
+		if strings.TrimSpace(resolved) == "" || strings.TrimSpace(resolved) == requiredTableNamePlaceholder {
+			updated.MIB.TableNames[metricName] = requiredTableNamePlaceholder
+		}
+	}
+
+	return updated
+}
+
+func GenerateMIB(config GeneratedConfig) error {
+	_ = config
+	return fmt.Errorf("generate-mib is not implemented yet")
+}
+
+func mapsEqual(left map[string]string, right map[string]string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+
+	for key, value := range left {
+		if right[key] != value {
+			return false
+		}
+	}
+
+	return true
+}
+
+func indexedMetricsEqual(left map[string]IndexedMetricConfig, right map[string]IndexedMetricConfig) bool {
+	leftBytes, leftErr := json.Marshal(left)
+	rightBytes, rightErr := json.Marshal(right)
+	if leftErr != nil || rightErr != nil {
+		return false
+	}
+
+	return bytes.Equal(leftBytes, rightBytes)
 }
 
 func ScrapeAndAggregate(metricEndpoint string, verbose bool) (ScrapeResult, error) {
@@ -270,7 +424,7 @@ func ScrapeAndAggregate(metricEndpoint string, verbose bool) (ScrapeResult, erro
 	}, nil
 }
 
-func GenerateMetricConfig(result ScrapeResult, endpoint string, baseOID string, scrapeInterval int) GeneratedConfig {
+func GenerateMetricConfig(result ScrapeResult, endpoint string, baseOID string, scrapeInterval int) (GeneratedConfig, error) {
 	metricNames := make([]string, 0, len(result.MetricStats))
 	for metricName := range result.MetricStats {
 		metricNames = append(metricNames, metricName)
@@ -281,6 +435,7 @@ func GenerateMetricConfig(result ScrapeResult, endpoint string, baseOID string, 
 	dataTypes := make(map[string]string, len(metricNames))
 	proposedOIDs := make(map[string]string, len(metricNames))
 	indexedMetrics := map[string]IndexedMetricConfig{}
+	idOrigins := map[string]string{}
 	nextOIDIndex := 1
 
 	for _, metricName := range metricNames {
@@ -290,27 +445,31 @@ func GenerateMetricConfig(result ScrapeResult, endpoint string, baseOID string, 
 
 		seriesBySignature := result.MetricSeries[metricName]
 		if len(seriesBySignature) == 0 {
-			dataTypes[snmpName] = inferredType
-			proposedOIDs[snmpName] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+			if err := registerField(dataTypes, proposedOIDs, idOrigins, snmpName, inferredType, fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex), metricName); err != nil {
+				return GeneratedConfig{}, err
+			}
 			nextOIDIndex++
 			continue
 		}
 
 		indexKey := fmt.Sprintf("%s_index", snmpName)
 		valueKey := fmt.Sprintf("%s_value", snmpName)
-		dataTypes[indexKey] = "Integer32"
-		proposedOIDs[indexKey] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+		if err := registerField(dataTypes, proposedOIDs, idOrigins, indexKey, "Integer32", fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex), metricName+" index"); err != nil {
+			return GeneratedConfig{}, err
+		}
 		nextOIDIndex++
-		dataTypes[valueKey] = inferredType
-		proposedOIDs[valueKey] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+		if err := registerField(dataTypes, proposedOIDs, idOrigins, valueKey, inferredType, fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex), metricName+" value"); err != nil {
+			return GeneratedConfig{}, err
+		}
 		nextOIDIndex++
 
 		labelNames := LabelNamesFromSeries(seriesBySignature)
 		labelKeys := make(map[string]string, len(labelNames))
 		for _, labelName := range labelNames {
 			labelTypeName := fmt.Sprintf("%s_label_%s", snmpName, ToSNMPName(labelName))
-			dataTypes[labelTypeName] = "OctetString"
-			proposedOIDs[labelTypeName] = fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex)
+			if err := registerField(dataTypes, proposedOIDs, idOrigins, labelTypeName, "OctetString", fmt.Sprintf("%s.%d", trimmedBaseOID, nextOIDIndex), metricName+" label "+labelName); err != nil {
+				return GeneratedConfig{}, err
+			}
 			nextOIDIndex++
 			labelKeys[labelName] = labelTypeName
 		}
@@ -339,13 +498,151 @@ func GenerateMetricConfig(result ScrapeResult, endpoint string, baseOID string, 
 		}
 	}
 
+	mib := DefaultMIBConfigStub()
+	for metricName := range indexedMetrics {
+		mib.TableNames[metricName] = requiredTableNamePlaceholder
+	}
+
 	return GeneratedConfig{
 		ScrapeInterval: scrapeInterval,
 		Endpoint:       endpoint,
 		DataTypes:      dataTypes,
 		ProposedOIDs:   proposedOIDs,
 		IndexedMetrics: indexedMetrics,
+		MIB:            mib,
+	}, nil
+}
+
+func registerField(dataTypes map[string]string, proposedOIDs map[string]string, idOrigins map[string]string, key string, dataType string, oid string, origin string) error {
+	if existingOrigin, exists := idOrigins[key]; exists {
+		return fmt.Errorf("name collision: generated identifier %q from %q conflicts with %q; choose explicit names to disambiguate", key, origin, existingOrigin)
 	}
+
+	idOrigins[key] = origin
+	dataTypes[key] = dataType
+	proposedOIDs[key] = oid
+	return nil
+}
+
+func LoadGeneratedConfig(path string) (GeneratedConfig, error) {
+	bytesIn, err := os.ReadFile(path)
+	if err != nil {
+		return GeneratedConfig{}, fmt.Errorf("read config file %q: %w", path, err)
+	}
+
+	var cfg GeneratedConfig
+	if err := json.Unmarshal(bytesIn, &cfg); err != nil {
+		return GeneratedConfig{}, fmt.Errorf("parse config file %q: %w", path, err)
+	}
+
+	return cfg, nil
+}
+
+func ValidateMIBTableNames(config GeneratedConfig) error {
+	if len(config.IndexedMetrics) == 0 {
+		return nil
+	}
+
+	if config.MIB.TableNames == nil {
+		return fmt.Errorf("mib.tableNames is required for indexed metrics")
+	}
+
+	missing := []string{}
+	for metricName := range config.IndexedMetrics {
+		tableName, err := resolveTableName(metricName, config.MIB.TableNames)
+		if err != nil {
+			return err
+		}
+		tableName = strings.TrimSpace(tableName)
+		if tableName == "" || tableName == requiredTableNamePlaceholder {
+			missing = append(missing, metricName)
+		}
+	}
+
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("mib.tableNames must be explicitly set for indexed metrics (currently missing/default): %s", strings.Join(missing, ", "))
+	}
+
+	return nil
+}
+
+func resolveTableName(metricName string, tableNames map[string]string) (string, error) {
+	if tableName, exists := tableNames[metricName]; exists {
+		return tableName, nil
+	}
+
+	if tableName, exists := tableNames["*"]; exists {
+		return tableName, nil
+	}
+
+	fuzzyMatches := []string{}
+	for pattern := range tableNames {
+		if pattern == "" || pattern == "*" || !strings.Contains(pattern, "*") {
+			continue
+		}
+		if wildcardMatch(pattern, metricName) {
+			fuzzyMatches = append(fuzzyMatches, pattern)
+		}
+	}
+
+	if len(fuzzyMatches) == 1 {
+		return tableNames[fuzzyMatches[0]], nil
+	}
+
+	if len(fuzzyMatches) > 1 {
+		sort.Strings(fuzzyMatches)
+		return "", fmt.Errorf("mib.tableNames has ambiguous fuzzy matches for %q: %s", metricName, strings.Join(fuzzyMatches, ", "))
+	}
+
+	return "", nil
+}
+
+func wildcardMatch(pattern string, value string) bool {
+	if pattern == "*" {
+		return true
+	}
+
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return value == pattern
+	}
+
+	startAnchored := !strings.HasPrefix(pattern, "*")
+	endAnchored := !strings.HasSuffix(pattern, "*")
+	index := 0
+
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+
+		found := strings.Index(value[index:], part)
+		if found < 0 {
+			return false
+		}
+
+		if i == 0 && startAnchored && index+found != 0 {
+			return false
+		}
+
+		index += found + len(part)
+	}
+
+	if endAnchored {
+		lastPart := ""
+		for i := len(parts) - 1; i >= 0; i-- {
+			if parts[i] != "" {
+				lastPart = parts[i]
+				break
+			}
+		}
+		if lastPart != "" && !strings.HasSuffix(value, lastPart) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func LabelSignature(labels LabelValues) string {

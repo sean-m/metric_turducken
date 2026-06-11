@@ -69,6 +69,14 @@ This provides an SNMP-like translation pattern similar to `ifIndex`: clients can
 - Within one generation run, assignment is deterministic.
 - If the set of label combinations changes over time, row indices may be reassigned in future generations.
 
+## MIB Generation Behavior
+- The JSON config is authoritative for MIB generation.
+- When `--generate-mib` is used with `--endpoint`, the tool scrapes that endpoint and compares inferred metric shape against the JSON (`dataTypes`, `proposedOIDs`, `indexedMetrics`).
+- When `--generate-mib` is used without `--endpoint`, it generates from the specified config file directly (no scrape validation).
+- If drift is detected, MIB generation fails and exits non-zero unless `--force` or `--patch-config` is also set.
+- With `--force` or `--patch-config`, the JSON is updated first, then MIB generation continues.
+- MIB generation failure behavior is fixed as strict. Any generation error fails with a non-zero exit code.
+
 ## CLI Options
 - `-d, --daemon`: Daemon mode. Used for executing as a service. Logs are written to stdout, stderror.
 - `-c, --config-file`: Path to the configuration file. 
@@ -77,4 +85,4 @@ This provides an SNMP-like translation pattern similar to `ifIndex`: clients can
 - `-g, --generate-config`: Generate configuration. Used to poll an endpoint and generate a configuration json file. If an existing json file exists, it will not be overwritten without the -f (force) flag.
 - `-h, --help`: Show help about these options.
 - `-p, --patch-config`: Combine existing configuration (if exists) with inferred configuration from polling endpoint.
-- `-m, --generate-mib`: Generate MIB description based on infered or explicit configuration. Panics if there's no configuration and an endpoint is not specified.
+- `-m, --generate-mib`: Generate MIB description from `--config-file` even when no endpoint is provided. If `-e` is also provided and scrape inference differs from JSON, it fails unless `-f` or `-p` is also set.
