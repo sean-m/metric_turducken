@@ -8,7 +8,7 @@ The utility operates as a long running service or as a command line utility for 
 - [x] Generate configuration with inferred types, names and proposed OIDs
 - [x] Parse command line arguements
 - [x] Parse labels and expose as OCTET STRING values
-- [ ] Generate MIB from configured types
+- [x] Generate MIB from configured types
 - [ ] HTTP authentication: Basic, OAuth.
 
 ## Service Configuration
@@ -76,6 +76,7 @@ This provides an SNMP-like translation pattern similar to `ifIndex`: clients can
 - If drift is detected, MIB generation fails and exits non-zero unless `--force` or `--patch-config` is also set.
 - With `--force` or `--patch-config`, the JSON is updated first, then MIB generation continues.
 - MIB generation failure behavior is fixed as strict. Any generation error fails with a non-zero exit code.
+- Output file path is derived from `--config-file` by replacing its extension with `.mib`.
 
 ## CLI Options
 - `-d, --daemon`: Daemon mode. Used for executing as a service. Logs are written to stdout, stderror.

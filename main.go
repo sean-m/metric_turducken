@@ -10,9 +10,11 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/textparse"
@@ -230,7 +232,7 @@ func Run(options CLIOptions) error {
 				}
 			}
 
-			if err := GenerateMIB(cfg); err != nil {
+			if err := GenerateMIB(cfg, options.ConfigFile); err != nil {
 				return fmt.Errorf("generate-mib failed: %w", err)
 			}
 
@@ -307,9 +309,351 @@ func ApplyInferredConfig(existing GeneratedConfig, inferred GeneratedConfig, end
 	return updated
 }
 
-func GenerateMIB(config GeneratedConfig) error {
-	_ = config
-	return fmt.Errorf("generate-mib is not implemented yet")
+func GenerateMIB(config GeneratedConfig, configPath string) error {
+	moduleName := sanitizeMIBModuleName(config.MIB.ModuleName)
+	if moduleName == "" {
+		base := strings.TrimSuffix(filepath.Base(configPath), filepath.Ext(configPath))
+		moduleName = sanitizeMIBModuleName(base)
+		if moduleName == "" {
+			moduleName = "METRICS-TURDUCKEN-MIB"
+		}
+	}
+
+	moduleOID := strings.TrimSpace(config.MIB.ModuleIdentityOID)
+	if moduleOID == "" {
+		moduleOID = ".1.3.6.1.4.1.55555"
+	}
+
+	moduleOIDComponents, err := oidToMIBComponents(moduleOID)
+	if err != nil {
+		return fmt.Errorf("invalid mib.moduleIdentityOID %q: %w", moduleOID, err)
+	}
+
+	tableNameByKey := map[string]string{}
+	for metricName, indexed := range config.IndexedMetrics {
+		tableName, err := resolveTableName(metricName, config.MIB.TableNames)
+		if err != nil {
+			return err
+		}
+		tableName = strings.TrimSpace(tableName)
+		if tableName == "" || tableName == requiredTableNamePlaceholder {
+			return fmt.Errorf("mib.tableNames must be explicitly set for indexed metrics before generating MIB")
+		}
+
+		tableNameByKey[indexed.IndexKey] = tableName
+		tableNameByKey[indexed.ValueKey] = tableName
+		for _, labelKey := range indexed.LabelKeys {
+			tableNameByKey[labelKey] = tableName
+		}
+	}
+
+	type mibObject struct {
+		SourceName   string
+		Identifier   string
+		Syntax       string
+		OIDParts     []int
+		Description  string
+		SortOIDValue string
+	}
+
+	objects := make([]mibObject, 0, len(config.DataTypes))
+	usedIdentifiers := map[string]string{}
+	usedOIDValues := map[string]string{}
+	for key, typeName := range config.DataTypes {
+		oidValue, ok := config.ProposedOIDs[key]
+		if !ok {
+			return fmt.Errorf("missing proposedOIDs entry for %q", key)
+		}
+
+		syntax, err := snmpTypeToMIBSyntax(typeName)
+		if err != nil {
+			return fmt.Errorf("unsupported type for %q: %w", key, err)
+		}
+
+		oidParts, err := parseOID(oidValue)
+		if err != nil {
+			return fmt.Errorf("invalid proposed OID for %q (%q): %w", key, oidValue, err)
+		}
+
+		identifier := sanitizeMIBIdentifier(key)
+		if identifier == "" {
+			return fmt.Errorf("unable to derive MIB identifier from key %q", key)
+		}
+		if existing, exists := usedIdentifiers[identifier]; exists {
+			return fmt.Errorf("MIB identifier collision: %q generated from both %q and %q", identifier, key, existing)
+		}
+		usedIdentifiers[identifier] = key
+
+		sortOIDValue := oidPartsToSortableString(oidParts)
+		if existing, exists := usedOIDValues[sortOIDValue]; exists {
+			return fmt.Errorf("OID collision: %q and %q both map to %q", key, existing, oidValue)
+		}
+		usedOIDValues[sortOIDValue] = key
+
+		description := fmt.Sprintf("Generated from metric key %q.", key)
+		if tableName, ok := tableNameByKey[key]; ok {
+			description = fmt.Sprintf("Generated from metric key %q in table %q.", key, tableName)
+		}
+
+		objects = append(objects, mibObject{
+			SourceName:   key,
+			Identifier:   identifier,
+			Syntax:       syntax,
+			OIDParts:     oidParts,
+			Description:  description,
+			SortOIDValue: sortOIDValue,
+		})
+	}
+
+	sort.Slice(objects, func(i, j int) bool {
+		if objects[i].SortOIDValue == objects[j].SortOIDValue {
+			return objects[i].Identifier < objects[j].Identifier
+		}
+		return objects[i].SortOIDValue < objects[j].SortOIDValue
+	})
+
+	lastUpdated := time.Now().UTC().Format("200601021504Z")
+	organization := strings.TrimSpace(config.MIB.Organization)
+	contact := strings.TrimSpace(config.MIB.ContactInfo)
+	description := strings.TrimSpace(config.MIB.Description)
+	revision := strings.TrimSpace(config.MIB.Revision)
+
+	if organization == "" {
+		organization = ""
+	}
+	if contact == "" {
+		contact = ""
+	}
+	if description == "" {
+		description = "Generated MIB module"
+	}
+	if revision == "" {
+		revision = "Initial generated revision"
+	}
+
+	var builder strings.Builder
+	builder.WriteString(moduleName)
+	builder.WriteString(" DEFINITIONS ::= BEGIN\n\n")
+	builder.WriteString("IMPORTS\n")
+	builder.WriteString("    MODULE-IDENTITY, OBJECT-TYPE, Integer32, Gauge32, Counter64, TimeTicks, Opaque\n")
+	builder.WriteString("        FROM SNMPv2-SMI\n")
+	builder.WriteString("    DateAndTime\n")
+	builder.WriteString("        FROM SNMPv2-TC;\n\n")
+
+	moduleIdent := sanitizeMIBIdentifier(strings.TrimSuffix(strings.ToLower(moduleName), "-mib"))
+	if moduleIdent == "" {
+		moduleIdent = "metrics-turducken"
+	}
+	builder.WriteString(moduleIdent)
+	builder.WriteString(" MODULE-IDENTITY\n")
+	builder.WriteString("    LAST-UPDATED \"")
+	builder.WriteString(lastUpdated)
+	builder.WriteString("\"\n")
+	builder.WriteString("    ORGANIZATION \"")
+	builder.WriteString(escapeMIBText(organization))
+	builder.WriteString("\"\n")
+	builder.WriteString("    CONTACT-INFO \"")
+	builder.WriteString(escapeMIBText(contact))
+	builder.WriteString("\"\n")
+	builder.WriteString("    DESCRIPTION \"")
+	builder.WriteString(escapeMIBText(description))
+	builder.WriteString("\"\n")
+	builder.WriteString("    REVISION \"")
+	builder.WriteString(lastUpdated)
+	builder.WriteString("\"\n")
+	builder.WriteString("    DESCRIPTION \"")
+	builder.WriteString(escapeMIBText(revision))
+	builder.WriteString("\"\n")
+	builder.WriteString("    ::= { ")
+	builder.WriteString(moduleOIDComponents)
+	builder.WriteString(" }\n\n")
+
+	for _, object := range objects {
+		builder.WriteString(object.Identifier)
+		builder.WriteString(" OBJECT-TYPE\n")
+		builder.WriteString("    SYNTAX ")
+		builder.WriteString(object.Syntax)
+		builder.WriteString("\n")
+		builder.WriteString("    MAX-ACCESS read-only\n")
+		builder.WriteString("    STATUS current\n")
+		builder.WriteString("    DESCRIPTION \"")
+		builder.WriteString(escapeMIBText(object.Description))
+		builder.WriteString("\"\n")
+		builder.WriteString("    ::= { ")
+		builder.WriteString(oidPartsToMIBComponents(object.OIDParts))
+		builder.WriteString(" }\n\n")
+	}
+
+	builder.WriteString("END\n")
+
+	outputPath := strings.TrimSuffix(configPath, filepath.Ext(configPath)) + ".mib"
+	if err := os.WriteFile(outputPath, []byte(builder.String()), 0644); err != nil {
+		return fmt.Errorf("write MIB file %q: %w", outputPath, err)
+	}
+
+	log.Printf("Generated MIB written to %s", outputPath)
+	return nil
+}
+
+func snmpTypeToMIBSyntax(typeName string) (string, error) {
+	switch strings.TrimSpace(typeName) {
+	case "Integer32":
+		return "Integer32", nil
+	case "Gauge32":
+		return "Gauge32", nil
+	case "Counter64":
+		return "Counter64", nil
+	case "Timeticks":
+		return "TimeTicks", nil
+	case "DateAndTime":
+		return "DateAndTime", nil
+	case "OctetString":
+		return "OCTET STRING", nil
+	case "Double":
+		return "Opaque", nil
+	default:
+		return "", fmt.Errorf("unknown SNMP type %q", typeName)
+	}
+}
+
+func parseOID(raw string) ([]int, error) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, ".")
+	if trimmed == "" {
+		return nil, fmt.Errorf("oid is empty")
+	}
+
+	parts := strings.Split(trimmed, ".")
+	result := make([]int, 0, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return nil, fmt.Errorf("oid contains empty segment")
+		}
+		value, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, fmt.Errorf("oid segment %q is not numeric", part)
+		}
+		if value < 0 {
+			return nil, fmt.Errorf("oid segment %q must be non-negative", part)
+		}
+		result = append(result, value)
+	}
+
+	if len(result) < 2 {
+		return nil, fmt.Errorf("oid must contain at least two segments")
+	}
+
+	return result, nil
+}
+
+func oidToMIBComponents(raw string) (string, error) {
+	parts, err := parseOID(raw)
+	if err != nil {
+		return "", err
+	}
+	return oidPartsToMIBComponents(parts), nil
+}
+
+func oidPartsToMIBComponents(parts []int) string {
+	if len(parts) == 0 {
+		return ""
+	}
+
+	builder := strings.Builder{}
+	builder.WriteString("iso")
+	for i := 1; i < len(parts); i++ {
+		builder.WriteString(" ")
+		builder.WriteString(strconv.Itoa(parts[i]))
+	}
+
+	return builder.String()
+}
+
+func oidPartsToSortableString(parts []int) string {
+	builder := strings.Builder{}
+	for i, value := range parts {
+		if i > 0 {
+			builder.WriteString(".")
+		}
+		builder.WriteString(fmt.Sprintf("%010d", value))
+	}
+	return builder.String()
+}
+
+func sanitizeMIBModuleName(name string) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return ""
+	}
+
+	n = strings.ToUpper(n)
+	parts := []rune{}
+	lastDash := false
+	for _, r := range n {
+		isLetter := r >= 'A' && r <= 'Z'
+		isDigit := r >= '0' && r <= '9'
+		if isLetter || isDigit {
+			parts = append(parts, r)
+			lastDash = false
+			continue
+		}
+		if !lastDash {
+			parts = append(parts, '-')
+			lastDash = true
+		}
+	}
+
+	out := strings.Trim(string(parts), "-")
+	if out == "" {
+		return ""
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		out = "M-" + out
+	}
+	if !strings.HasSuffix(out, "-MIB") {
+		out += "-MIB"
+	}
+
+	return out
+}
+
+func sanitizeMIBIdentifier(name string) string {
+	n := strings.TrimSpace(strings.ToLower(name))
+	if n == "" {
+		return ""
+	}
+
+	builder := strings.Builder{}
+	lastDash := false
+	for _, r := range n {
+		isLetter := r >= 'a' && r <= 'z'
+		isDigit := r >= '0' && r <= '9'
+		if isLetter || isDigit {
+			builder.WriteRune(r)
+			lastDash = false
+			continue
+		}
+		if !lastDash {
+			builder.WriteRune('-')
+			lastDash = true
+		}
+	}
+
+	out := strings.Trim(builder.String(), "-")
+	if out == "" {
+		return ""
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		out = "m-" + out
+	}
+	return out
+}
+
+func escapeMIBText(text string) string {
+	replaced := strings.ReplaceAll(text, "\n", " ")
+	replaced = strings.ReplaceAll(replaced, "\r", " ")
+	replaced = strings.ReplaceAll(replaced, "\"", "'")
+	return strings.TrimSpace(replaced)
 }
 
 func mapsEqual(left map[string]string, right map[string]string) bool {
